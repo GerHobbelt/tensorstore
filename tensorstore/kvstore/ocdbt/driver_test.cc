@@ -38,10 +38,13 @@
 #include "tensorstore/context.h"
 #include "tensorstore/internal/cache/kvs_backed_cache_testutil.h"
 #include "tensorstore/internal/global_initializer.h"
+#include "tensorstore/internal/http/default_transport.h"
+#include "tensorstore/internal/http/http_response.h"
+#include "tensorstore/internal/http/http_transport.h"
+#include "tensorstore/internal/http/mock_http_transport.h"
 #include "tensorstore/internal/testing/json_gtest.h"
 #include "tensorstore/internal/testing/scoped_directory.h"
 #include "tensorstore/internal/uri/path.h"
-#include "tensorstore/internal/uri/percent_coder.h"
 #include "tensorstore/json_serialization_options_base.h"
 #include "tensorstore/kvstore/byte_range.h"
 #include "tensorstore/kvstore/key_range.h"
@@ -82,6 +85,9 @@ using ::tensorstore::internal::MatchesKvsReadResultNotFound;
 using ::tensorstore::internal::MatchesListEntry;
 using ::tensorstore::internal::MockKeyValueStore;
 using ::tensorstore::internal::UniqueNow;
+using ::tensorstore::internal_http::DefaultMockHttpTransport;
+using ::tensorstore::internal_http::HttpResponse;
+using ::tensorstore::internal_http::SetDefaultHttpTransport;
 using ::tensorstore::internal_ocdbt::BtreeNodeEncoder;
 using ::tensorstore::internal_ocdbt::BtreeNodeHeight;
 using ::tensorstore::internal_ocdbt::CommitTime;
@@ -1927,6 +1933,118 @@ TEST(OcdbtTest, SeparateManifestSupportedFeatures) {
                   MatchesListEntry("manifest_dir/manifest.ocdbt"),
                   MatchesListEntry("manifest_dir/manifest.0000000000000001"),
                   MatchesListEntry("manifest_dir/manifest.0000000000000002"))));
+}
+
+TEST(OcdbtTest, MaxDecodedNodeBytesValidation) {
+  TENSORSTORE_EXPECT_OK(kvstore::Spec::FromJson(
+      {{"driver", "ocdbt"},
+       {"base", "memory://"},
+       {"config", {{"max_decoded_node_bytes", 268435456}}}}));
+  EXPECT_THAT(kvstore::Spec::FromJson(
+                  {{"driver", "ocdbt"},
+                   {"base", "memory://"},
+                   {"config", {{"max_decoded_node_bytes", 268435457}}}}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Verify that a legacy manifest with `max_decoded_node_bytes > 256 MiB` can
+  // be opened, its bound spec round-tripped through JSON, reopened with that
+  // bound spec, and written/read without error.
+  auto context = Context::Default();
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto base_store, kvstore::Open("memory://legacy_max/", context).result());
+  Manifest manifest;
+  manifest.config.max_decoded_node_bytes = 1000000000;
+  auto& v = manifest.versions.emplace_back();
+  v.generation_number = 1;
+  v.root_height = 0;
+  v.commit_time = CommitTime{1};
+  v.root.location = IndirectDataReference::Missing();
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(auto encoded_manifest,
+                                   EncodeManifest(manifest));
+  TENSORSTORE_ASSERT_OK(
+      kvstore::Write(base_store, "manifest.ocdbt", encoded_manifest));
+
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto store,
+      kvstore::Open({{"driver", "ocdbt"}, {"base", "memory://legacy_max/"}},
+                    context)
+          .result());
+  TENSORSTORE_ASSERT_OK(kvstore::Write(store, "a", absl::Cord("v1")));
+
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(auto bound_spec, store.spec());
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(auto bound_json, bound_spec.ToJson());
+  EXPECT_EQ(bound_json["config"]["max_decoded_node_bytes"], 268435456);
+  // Use a separate cache pool so `store2` re-reads and validates the manifest.
+  bound_json["cache_pool"] = {{"total_bytes_limit", 0}};
+  TENSORSTORE_EXPECT_OK(kvstore::Spec::FromJson(bound_json));
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(auto store2,
+                                   kvstore::Open(bound_json, context).result());
+  TENSORSTORE_ASSERT_OK(kvstore::Write(store2, "b", absl::Cord("v2")));
+  EXPECT_THAT(kvstore::Read(store2, "a").result(),
+              MatchesKvsReadResult(absl::Cord("v1")));
+  EXPECT_THAT(kvstore::Read(store2, "b").result(),
+              MatchesKvsReadResult(absl::Cord("v2")));
+}
+
+TEST(OcdbtTest, HttpBaseRejectsDotDotDataFilePath) {
+  auto context = Context::Default();
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto mem_ocdbt, kvstore::Open({{"driver", "ocdbt"},
+                                     {"base", "memory://src/"},
+                                     {"config", {{"manifest_kind", "single"}}}},
+                                    context)
+                          .result());
+  TENSORSTORE_ASSERT_OK(kvstore::Write(mem_ocdbt, "k", absl::Cord("val")));
+
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto mem_base, kvstore::Open("memory://src/", context).result());
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto encoded_manifest,
+      kvstore::Read(mem_base, "manifest.ocdbt").result());
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto orig_manifest,
+      tensorstore::internal_ocdbt::DecodeManifest(encoded_manifest.value));
+  ASSERT_FALSE(orig_manifest.versions.empty());
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto node_read,
+      kvstore::Read(
+          mem_base,
+          orig_manifest.versions.back().root.location.file_id.FullPath())
+          .result());
+
+  auto crafted_manifest = orig_manifest;
+  crafted_manifest.versions.back().root.location.file_id =
+      DataFileId{"", "../secret"};
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(auto crafted_bytes,
+                                   EncodeManifest(crafted_manifest));
+
+  auto mock_transport = std::make_shared<DefaultMockHttpTransport>(
+      DefaultMockHttpTransport::Responses{
+          {"GET https://example.com/ocdbt/manifest.ocdbt",
+           HttpResponse{200, crafted_bytes}},
+          {"GET https://example.com/ocdbt/../secret",
+           HttpResponse{200, node_read.value}},
+      });
+  auto prev_transport = SetDefaultHttpTransport(mock_transport);
+  struct RestoreTransport {
+    std::shared_ptr<tensorstore::internal_http::HttpTransport> prev;
+    ~RestoreTransport() { SetDefaultHttpTransport(std::move(prev)); }
+  } restore{std::move(prev_transport)};
+
+  // HTTP base blocks `..` data file paths before issuing a request.
+  TENSORSTORE_ASSERT_OK_AND_ASSIGN(
+      auto http_ocdbt,
+      kvstore::Open({{"driver", "ocdbt"},
+                     {"base", "https://example.com/ocdbt/"},
+                     {"cache_pool", {{"total_bytes_limit", 0}}}},
+                    context)
+          .result());
+  EXPECT_THAT(kvstore::Read(http_ocdbt, "k").result(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("must not contain \"..\"")));
+  for (const auto& req : mock_transport->requests()) {
+    EXPECT_THAT(req.url, ::testing::Not(HasSubstr("secret")));
+  }
 }
 
 }  // namespace
